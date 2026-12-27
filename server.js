@@ -1,0 +1,201 @@
+'use strict';
+
+// Consent-gated relay. Production deployments can terminate TLS at the hosting proxy.
+const http = require('node:http');
+const https = require('node:https');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+
+const root = __dirname;
+const production = process.env.NODE_ENV === 'production';
+const proxyTls = process.env.SUPPORT_PROXY_TLS === '1';
+const host = process.env.SUPPORT_HOST || (production ? '0.0.0.0' : '127.0.0.1');
+const port = Number(process.env.SUPPORT_PORT || process.env.PORT || 8788);
+const operatorToken = process.env.SUPPORT_OPERATOR_TOKEN || crypto.randomBytes(32).toString('base64url');
+const sessions = new Map();
+const clients = new Set();
+const JOIN_TTL = 5 * 60 * 1000;
+const ACTIVE_TTL = 60 * 60 * 1000;
+
+if (production && (!process.env.SUPPORT_OPERATOR_TOKEN || (!proxyTls && (!process.env.SUPPORT_TLS_KEY || !process.env.SUPPORT_TLS_CERT)))) {
+  throw new Error('Production requires SUPPORT_OPERATOR_TOKEN and either proxy TLS or TLS key/cert.');
+}
+
+function sendJson(res, code, body) {
+  const data = Buffer.from(JSON.stringify(body));
+  res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'content-length': data.length, 'cache-control': 'no-store' });
+  res.end(data);
+}
+function randomCode() { return crypto.randomBytes(10).toString('base64url').toUpperCase(); }
+function parseAuth(req) { return (req.headers.authorization || '').replace(/^Bearer\s+/i, ''); }
+function cleanup() {
+  const now = Date.now();
+  for (const [code, s] of sessions) {
+    if (s.expires < now || s.ended) {
+      if (s.operator) s.operator.close(1000, 'expired');
+      if (s.client) s.client.close(1000, 'expired');
+      sessions.delete(code);
+    }
+  }
+}
+
+function httpHandler(req, res) {
+  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  const loopback = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress);
+  if (req.method === 'GET' && url.pathname === '/api/dev-token' && !production && loopback) {
+    return sendJson(res, 200, { token: operatorToken });
+  }
+  if (req.method === 'POST' && url.pathname === '/api/session') {
+    if (parseAuth(req) !== operatorToken) return sendJson(res, 401, { error: 'unauthorized' });
+    cleanup();
+    let code; do { code = randomCode(); } while (sessions.has(code));
+    sessions.set(code, { code, created: Date.now(), expires: Date.now() + JOIN_TTL, operator: null, client: null, approved: false, ended: false });
+    return sendJson(res, 201, { code, expiresInSeconds: JOIN_TTL / 1000 });
+  }
+  if (req.method === 'GET' && (url.pathname === '/join' || url.pathname === '/join/')) {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+    return fs.createReadStream(path.join(root, 'join.html')).pipe(res);
+  }
+  if (req.method === 'GET' && url.pathname === '/client-agent.ps1') {
+    const code = url.searchParams.get('code') || '';
+    const requestHost = req.headers.host || '';
+    if (!/^[A-Za-z0-9.-]+(?::\d{1,5})?$/.test(requestHost) || (code && !/^[A-Z0-9_-]{10,20}$/.test(code))) {
+      return sendJson(res, 400, { error: 'invalid download parameters' });
+    }
+    const agentPath = path.join(root, 'client-agent.ps1');
+    let agent = fs.readFileSync(agentPath, 'utf8');
+    agent = agent.replace("[string]$DefaultServerUrl = 'ws://127.0.0.1:8788/ws'", `[string]$DefaultServerUrl = 'wss://${requestHost}/ws'`);
+    agent = agent.replace("[string]$DefaultCode = ''", `[string]$DefaultCode = '${code}'`);
+    const data = Buffer.from(agent, 'utf8');
+    res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'content-disposition': 'attachment; filename="maanah-client-agent.ps1"', 'content-length': data.length, 'cache-control': 'no-store' });
+    return res.end(data);
+  }
+  if (url.pathname === '/' || url.pathname === '/operator.html') {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+    return fs.createReadStream(path.join(root, 'operator.html')).pipe(res);
+  }
+  if (url.pathname === '/health') return sendJson(res, 200, { ok: true, sessions: sessions.size });
+  res.writeHead(404); res.end('Not found');
+}
+
+function encodeFrame(opcode, payload) {
+  const body = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
+  let header;
+  if (body.length < 126) { header = Buffer.from([0x80 | opcode, body.length]); }
+  else if (body.length < 65536) { header = Buffer.alloc(4); header[0] = 0x80 | opcode; header[1] = 126; header.writeUInt16BE(body.length, 2); }
+  else { header = Buffer.alloc(10); header[0] = 0x80 | opcode; header[1] = 127; header.writeBigUInt64BE(BigInt(body.length), 2); }
+  return Buffer.concat([header, body]);
+}
+function safeSend(peer, object) {
+  if (!peer || peer.destroyed) return;
+  const text = JSON.stringify(object);
+  if (Buffer.byteLength(text) > 6_000_000) return peer.close(1009, 'message too large');
+  peer.write(encodeFrame(1, text));
+}
+function closePeer(peer, code = 1000, why = 'closed') {
+  if (!peer || peer.destroyed) return;
+  const reason = Buffer.from(why).subarray(0, 100);
+  const body = Buffer.alloc(2 + reason.length); body.writeUInt16BE(code, 0); reason.copy(body, 2);
+  peer.write(encodeFrame(8, body)); peer.end();
+}
+
+function onUpgrade(req, socket, head) {
+  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  if (url.pathname !== '/ws' || !req.headers['sec-websocket-key'] || req.headers['sec-websocket-version'] !== '13') {
+    socket.write('HTTP/1.1 400 Bad Request\r\n\r\n'); return socket.destroy();
+  }
+  const origin = req.headers.origin;
+  if (origin) {
+    try { if (new URL(origin).host !== req.headers.host) { socket.write('HTTP/1.1 403 Forbidden\r\n\r\n'); return socket.destroy(); } }
+    catch { socket.write('HTTP/1.1 403 Forbidden\r\n\r\n'); return socket.destroy(); }
+  }
+  const key = req.headers['sec-websocket-key'];
+  const accept = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+  socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+  socket.setNoDelay(true);
+  const peer = { socket, buffer: head || Buffer.alloc(0), role: null, session: null, destroyed: false, close(code, why) { closePeer(socket, code, why); } };
+  clients.add(peer);
+
+  function fail(code, message) { safeSend(socket, { type: 'error', message }); closePeer(socket, code, message); }
+  function handleMessage(raw) {
+    let msg; try { msg = JSON.parse(raw.toString('utf8')); } catch { return fail(1007, 'invalid json'); }
+    if (!peer.role) {
+      if (msg.type === 'operator' && msg.token === operatorToken && typeof msg.code === 'string') {
+        const s = sessions.get(msg.code); if (!s || s.expires < Date.now() || s.operator) return fail(1008, 'session unavailable');
+        peer.role = 'operator'; peer.session = s; s.operator = socket;
+        safeSend(socket, { type: 'state', state: s.approved ? 'approved' : s.client ? 'waiting_for_consent' : 'waiting_for_client', expiresAt: s.expires });
+        if (s.client) safeSend(s.client, { type: 'operator_present' });
+        return;
+      }
+      if (msg.type === 'client' && typeof msg.code === 'string') {
+        const s = sessions.get(msg.code); if (!s || s.expires < Date.now() || s.client) return fail(1008, 'session unavailable');
+        peer.role = 'client'; peer.session = s; s.client = socket;
+        safeSend(socket, { type: 'state', state: 'waiting_for_consent', expiresAt: s.expires });
+        if (s.operator) safeSend(s.operator, { type: 'state', state: 'waiting_for_consent', expiresAt: s.expires });
+        if (s.operator) safeSend(socket, { type: 'operator_present' });
+        return;
+      }
+      return fail(1008, 'authenticate first');
+    }
+    const s = peer.session;
+    if (!s || s.ended || s.expires < Date.now()) return fail(1008, 'session ended');
+    if (peer.role === 'client' && msg.type === 'approve') {
+      s.approved = true; s.expires = Date.now() + ACTIVE_TTL; safeSend(s.operator, { type: 'state', state: 'approved', expiresAt: s.expires }); safeSend(socket, { type: 'state', state: 'approved', expiresAt: s.expires }); return;
+    }
+    if (peer.role === 'client' && msg.type === 'frame' && s.approved) {
+      if (typeof msg.data !== 'string' || msg.data.length > 5_500_000) return fail(1009, 'frame too large');
+      safeSend(s.operator, { type: 'frame', data: msg.data, width: msg.width, height: msg.height }); return;
+    }
+    if (peer.role === 'operator' && msg.type === 'input' && s.approved) {
+      if (!['move', 'click', 'keyDown', 'keyUp'].includes(msg.action)) return;
+      safeSend(s.client, msg); return;
+    }
+    if (msg.type === 'end') {
+      s.ended = true; safeSend(s.operator, { type: 'state', state: 'ended' }); safeSend(s.client, { type: 'state', state: 'ended' }); return;
+    }
+  }
+
+  function parseFrames() {
+    while (peer.buffer.length >= 2) {
+      const b0 = peer.buffer[0], b1 = peer.buffer[1];
+      const opcode = b0 & 0x0f, masked = !!(b1 & 0x80);
+      let len = b1 & 0x7f, offset = 2;
+      if (len === 126) { if (peer.buffer.length < 4) return; len = peer.buffer.readUInt16BE(2); offset = 4; }
+      else if (len === 127) { if (peer.buffer.length < 10) return; const big = peer.buffer.readBigUInt64BE(2); if (big > 6_000_000n) return fail(1009, 'message too large'); len = Number(big); offset = 10; }
+      if (!masked) return fail(1002, 'client frames must be masked');
+      if (peer.buffer.length < offset + 4 + len) return;
+      const mask = peer.buffer.subarray(offset, offset + 4); offset += 4;
+      const payload = Buffer.from(peer.buffer.subarray(offset, offset + len));
+      for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
+      peer.buffer = peer.buffer.subarray(offset + len);
+      if (opcode === 8) { closePeer(socket); return; }
+      if (opcode === 9) { socket.write(encodeFrame(10, payload)); continue; }
+      if (opcode !== 1) return fail(1003, 'text messages only');
+      handleMessage(payload);
+    }
+  }
+  socket.on('data', chunk => { peer.buffer = Buffer.concat([peer.buffer, chunk]); parseFrames(); });
+  if (peer.buffer.length) parseFrames();
+  socket.on('close', () => {
+    clients.delete(peer);
+    const s = peer.session;
+    if (s) {
+      if (peer.role === 'operator' && s.operator === socket) s.operator = null;
+      if (peer.role === 'client' && s.client === socket) { s.client = null; safeSend(s.operator, { type: 'state', state: 'client_disconnected' }); }
+    }
+  });
+  socket.on('error', () => clients.delete(peer));
+}
+
+const server = production && !proxyTls
+  ? https.createServer({ key: fs.readFileSync(process.env.SUPPORT_TLS_KEY), cert: fs.readFileSync(process.env.SUPPORT_TLS_CERT) }, httpHandler)
+  : http.createServer(httpHandler);
+server.on('upgrade', onUpgrade);
+server.listen(port, host, () => {
+  console.log(`Remote support relay listening at ${production ? 'https' : 'http'}://${host}:${port}`);
+  if (!process.env.SUPPORT_OPERATOR_TOKEN) console.log(`Local operator token: ${operatorToken}`);
+  if (!production) console.log('Local prototype only. It is not encrypted and listens on loopback.');
+});
+setInterval(cleanup, 30_000).unref();
+
