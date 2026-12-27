@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: maanah-support-relay
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: SUPPORT_PROXY_TLS
+        value: "1"
+      - key: SUPPORT_OPERATOR_TOKEN
+        generateValue: true
+
