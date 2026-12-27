@@ -3,6 +3,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const fs = require('node:fs');
+const http = require('node:http');
+const crypto = require('node:crypto');
 const { spawn, spawnSync } = require('node:child_process');
 const { TOKEN, startServer, createCode, connect } = require('./helpers');
 
@@ -16,7 +18,15 @@ if (!shells.length) test('client script checks', { skip: 'PowerShell is not inst
 for (const shell of shells) {
   test(`${shell}: script parses, compiles and drains a burst of input`, { timeout: 90_000 }, async t => {
     const server = await startServer(t); const code = await createCode(server);
-    const child = spawn(shell, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'client-agent-check.ps1'), '-Port', String(server.port), '-Code', code]);
+    // Completes the handshake and then never reads again.
+    const stalled = http.createServer().on('upgrade', (req, socket) => {
+      socket.on('error', () => {});
+      const accept = crypto.createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+      socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+      socket.pause(); t.after(() => socket.destroy());
+    });
+    await new Promise(r => stalled.listen(0, '127.0.0.1', r)); t.after(() => stalled.close());
+    const child = spawn(shell, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'client-agent-check.ps1'), '-Port', String(server.port), '-Code', code, '-StalledPort', String(stalled.address().port)]);
     t.after(() => child.kill());
     let out = ''; child.stdout.on('data', d => { out += d; }); child.stderr.on('data', d => { out += d; });
     const done = new Promise(r => child.on('exit', r));
@@ -30,5 +40,6 @@ for (const shell of shells) {
     operator.send({ type: 'input', action: 'keyDown', code: 'KeyA' });
     operator.send({ type: 'input', action: 'move', x: 0.25, y: 0.25 });
     assert.equal(await done, 0, out);
+    t.diagnostic(out.trim().replace(/\s*\n/g, '; '));
   });
 }

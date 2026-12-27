@@ -60,19 +60,72 @@ $approveButton=[System.Windows.Forms.Button]::new();$approveButton.Text='איש�
 $timer=[System.Windows.Forms.Timer]::new();$timer.Interval=350
 $inputTimer=[System.Windows.Forms.Timer]::new();$inputTimer.Interval=30
 $script:ws=$null;$script:recvTask=$null;$script:recvBuf=$null;$script:approved=$false;$script:operatorPresent=$false;$script:frameCounter=0;$script:pendingMove=$null;$script:recvText=[IO.MemoryStream]::new()
+$script:operatorId='';$script:approvedId='';$script:connectTask=$null;$script:connectClock=$null;$script:sendTask=$null;$script:outbox=[Collections.Generic.Queue[string]]::new()
 
 function Start-Receive {
+  $script:recvTask=$null
   if($script:ws -and $script:ws.State -eq [Net.WebSockets.WebSocketState]::Open){$script:recvBuf=[byte[]]::new(65536);$script:recvTask=$script:ws.ReceiveAsync([ArraySegment[byte]]::new($script:recvBuf),[Threading.CancellationToken]::None)}
 }
-function Send-Message($obj){if($script:ws -and $script:ws.State -eq [Net.WebSockets.WebSocketState]::Open){$bytes=[Text.Encoding]::UTF8.GetBytes(($obj|ConvertTo-Json -Compress -Depth 5));$script:ws.SendAsync([ArraySegment[byte]]::new($bytes),[Net.WebSockets.WebSocketMessageType]::Text,$true,[Threading.CancellationToken]::None).GetAwaiter().GetResult()}}
-function Stop-Session($message){$timer.Stop();$inputTimer.Stop();$script:approved=$false;[RemoteSupportInput]::ReleaseAllKeys();if($script:ws){try{Send-Message @{type='end'};$script:ws.CloseAsync([Net.WebSockets.WebSocketCloseStatus]::NormalClosure,'ended',[Threading.CancellationToken]::None).GetAwaiter().GetResult()}catch{};$script:ws.Dispose();$script:ws=$null};$connect.Enabled=$true;$disconnect.Enabled=$false;$consent.Enabled=$true;$approveButton.Enabled=$false;$status.Text=$message}
+# Sending never blocks the window: one message is on its way at a time, the others wait in the outbox.
+function Send-Message($obj){$script:outbox.Enqueue(($obj|ConvertTo-Json -Compress -Depth 5));Invoke-Outbox}
+function Test-SendReady {
+  if($script:sendTask){if(-not $script:sendTask.IsCompleted){return $false};$task=$script:sendTask;$script:sendTask=$null;[void]$task.GetAwaiter().GetResult()}
+  return ($script:ws -and $script:ws.State -eq [Net.WebSockets.WebSocketState]::Open)
+}
+function Invoke-Outbox {
+  if($script:outbox.Count -and (Test-SendReady)){
+    $bytes=[Text.Encoding]::UTF8.GetBytes($script:outbox.Dequeue())
+    $script:sendTask=$script:ws.SendAsync([ArraySegment[byte]]::new($bytes),[Net.WebSockets.WebSocketMessageType]::Text,$true,[Threading.CancellationToken]::None)
+  }
+}
+# Sharing and control stop here, on this computer, before anything is sent. Telling the server
+# gets about a second at most; after that the connection is cut, and the server informs the operator.
+function Stop-Session($message){
+  $timer.Stop();$inputTimer.Stop()
+  $script:approved=$false;$script:approvedId='';$script:operatorId='';$script:operatorPresent=$false;$script:pendingMove=$null
+  [RemoteSupportInput]::ReleaseAllKeys()
+  $socket=$script:ws;$script:ws=$null;$script:connectTask=$null;$script:outbox.Clear()
+  $connect.Enabled=$true;$disconnect.Enabled=$false;$consent.Enabled=$true;$approveButton.Enabled=$false;$status.Text=$message;$status.Refresh()
+  if($socket){
+    try{
+      if($socket.State -eq [Net.WebSockets.WebSocketState]::Open -and (-not $script:sendTask -or $script:sendTask.Wait(400))){
+        $bytes=[Text.Encoding]::UTF8.GetBytes('{"type":"end"}')
+        if($socket.SendAsync([ArraySegment[byte]]::new($bytes),[Net.WebSockets.WebSocketMessageType]::Text,$true,[Threading.CancellationToken]::None).Wait(300)){
+          [void]$socket.CloseOutputAsync([Net.WebSockets.WebSocketCloseStatus]::NormalClosure,'ended',[Threading.CancellationToken]::None).Wait(300)
+          # Give the server a moment to answer, otherwise an abrupt close can discard the message above.
+          if($script:recvTask){[void]$script:recvTask.Wait(300)}
+        }
+      }
+    }catch{}
+    try{$socket.Abort()}catch{};$socket.Dispose()
+  }
+  $script:sendTask=$null;$script:recvTask=$null
+}
+# Called while the server is being reached. Render's free plan can need about a minute to wake up.
+function Complete-Connect {
+  if(-not $script:connectTask.IsCompleted){if($script:connectClock.Elapsed.TotalSeconds -gt 90){Stop-Session 'השרת לא ענה. בדוק/י את החיבור לאינטרנט ונסה/י שוב.'};return}
+  $task=$script:connectTask;$script:connectTask=$null
+  try{[void]$task.GetAwaiter().GetResult()}catch{Stop-Session ('החיבור נכשל: '+$_.Exception.GetBaseException().Message);return}
+  Send-Message @{type='client';code=$codeBox.Text.Trim()};Start-Receive
+  $status.Text='מחובר לשרת וממתין לנציג. שיתוף המסך יתחיל רק אחרי לחיצה שלך על "אישור שיתוף ושליטה".'
+  $timer.Start()
+}
 
 function Invoke-ServerMessage($msg){
-  if($msg.type -eq 'error'){Stop-Session ('השרת דחה את החיבור: '+$msg.message);return}
-  if($msg.type -eq 'operator_present'){$script:operatorPresent=$true;$approveButton.Enabled=$true;$status.Text='נציג התמיכה מחובר. לחץ/י על אישור שיתוף ושליטה כדי להתחיל.';return}
+  if($msg.type -eq 'error'){
+    $reason=switch($msg.message){'session unavailable'{'הקוד לא פעיל או שפג תוקפו. פתח/י את קישור התמיכה מחדש וקבל/י קוד חדש.'}'too many attempts'{'יותר מדי ניסיונות. נסה/י שוב בעוד דקה.'}default{'השרת דחה את החיבור: '+$msg.message}}
+    Stop-Session $reason;return
+  }
+  if($msg.type -eq 'operator_present'){$script:approved=$false;$script:operatorPresent=$true;$script:operatorId=[string]$msg.operatorId;$approveButton.Enabled=$true;$status.Text='נציג התמיכה מחובר. לחץ/י על אישור שיתוף ושליטה כדי להתחיל.';return}
+  if($msg.type -eq 'operator_left'){
+    $script:approved=$false;$script:approvedId='';$script:operatorId='';$script:operatorPresent=$false;$script:pendingMove=$null
+    [RemoteSupportInput]::ReleaseAllKeys();$approveButton.Enabled=$false
+    $status.Text='הנציג התנתק והשיתוף נעצר. אם נציג יתחבר שוב, יידרש אישור חדש שלך.';return
+  }
   if($msg.type -eq 'state'){
-    if($msg.state -eq 'approved'){$script:approved=$true;$approveButton.Enabled=$false;$status.Text='החיבור פעיל באישור שלך. אפשר לנתק בכל רגע.'}
-    elseif($msg.state -eq 'ended'){Stop-Session 'נציג התמיכה סיים את המפגש.'}
+    # Only the operator whose approval was clicked in this window gets control, whatever the server says.
+    if($msg.state -eq 'approved' -and $script:approvedId -and $msg.operatorId -eq $script:approvedId -and $script:operatorId -eq $script:approvedId){$script:approved=$true;$approveButton.Enabled=$false;$status.Text='החיבור פעיל באישור שלך. אפשר לנתק בכל רגע.'}
+    elseif($msg.state -eq 'ended'){Stop-Session $(if($msg.reason -eq 'expired'){'זמן המפגש הסתיים.'}else{'נציג התמיכה סיים את המפגש.'})}
     return
   }
   if($msg.type -ne 'input' -or -not $script:approved){return}
@@ -125,20 +178,24 @@ function Get-ScreenJpeg([int]$maxWidth=1280){
 
 $inputTimer.Add_Tick({
   if(-not $script:ws){return}
-  try{Receive-Pending}catch{Stop-Session 'החיבור נותק.'}
+  if($script:connectTask){Complete-Connect;return}
+  try{Receive-Pending;Invoke-Outbox}catch{Stop-Session 'החיבור נותק.'}
 })
 $timer.Add_Tick({
   if(-not $script:ws -or $script:ws.State -ne [Net.WebSockets.WebSocketState]::Open){Stop-Session 'החיבור נסגר.';return}
+  # A frame is captured only when the previous one has left, so a slow network means fewer frames, not a queue.
   if(-not $script:approved){return}
+  try{if($script:outbox.Count -or -not (Test-SendReady)){return}}catch{Stop-Session 'החיבור נותק.';return}
   try{$frame=Get-ScreenJpeg;$script:frameCounter++;Send-Message @{type='frame';data=$frame.data;width=$frame.width;height=$frame.height}}catch{Stop-Session 'לא ניתן לשדר את המסך.'}
 })
 
 $connect.Add_Click({
   if(-not $isAdmin){try{$hostExe=(Get-Process -Id $PID).Path;$elevatedArgs='-NoProfile -ExecutionPolicy Bypass -File "'+$script+'" -DefaultServerUrl "'+$DefaultServerUrl+'" -DefaultCode "'+$DefaultCode+'"';Start-Process -FilePath $hostExe -Verb RunAs -ArgumentList $elevatedArgs;$form.Close()}catch{[Windows.Forms.MessageBox]::Show('בקשת UAC בוטלה. לא התחיל חיבור.','לא ניתנה הרשאה')|Out-Null};return}
   if(-not $consent.Checked){$status.Text='צריך לסמן אישור לפני החיבור.';return};if($codeBox.Text.Trim() -notmatch '^\d{10}$'){$status.Text='קוד המפגש צריך להיות בן 10 ספרות. פתח/י קישור תמיכה חדש וקבל/י קוד חדש.';return}
-  try{$uri=[Uri]$serverBox.Text;if($uri.Scheme -notin @('ws','wss')){throw 'כתובת השרת חייבת להתחיל ב־ws:// או wss://'};$script:recvText.SetLength(0);$script:pendingMove=$null;$script:ws=[Net.WebSockets.ClientWebSocket]::new();$script:ws.ConnectAsync($uri,[Threading.CancellationToken]::None).GetAwaiter().GetResult();Send-Message @{type='client';code=$codeBox.Text.Trim()};Start-Receive;$status.Text='מחובר לשרת וממתין לנציג. שיתוף המסך יתחיל רק אחרי לחיצה שלך על "אישור שיתוף ושליטה".';$connect.Enabled=$false;$disconnect.Enabled=$true;$consent.Enabled=$false;$timer.Start();$inputTimer.Start()}catch{$status.Text='החיבור נכשל: '+$_.Exception.Message;if($script:ws){$script:ws.Dispose();$script:ws=$null}}
+  try{$uri=[Uri]$serverBox.Text;if($uri.Scheme -notin @('ws','wss')){throw 'כתובת השרת חייבת להתחיל ב־ws:// או wss://'};$script:recvText.SetLength(0);$script:pendingMove=$null;$script:outbox.Clear();$script:sendTask=$null;$script:ws=[Net.WebSockets.ClientWebSocket]::new();$script:connectClock=[Diagnostics.Stopwatch]::StartNew();$script:connectTask=$script:ws.ConnectAsync($uri,[Threading.CancellationToken]::None);$status.Text='מתחבר לשרת. זה עשוי להימשך עד דקה.';$connect.Enabled=$false;$disconnect.Enabled=$true;$consent.Enabled=$false;$inputTimer.Start()}catch{$status.Text='החיבור נכשל: '+$_.Exception.Message;if($script:ws){$script:ws.Dispose();$script:ws=$null}}
 })
-$approveButton.Add_Click({if($script:operatorPresent){Send-Message @{type='approve'};$approveButton.Enabled=$false;$status.Text='אישרת שיתוף ושליטה זמניים.'}})
+$approveButton.Add_Click({if($script:operatorPresent){$script:approvedId=$script:operatorId;Send-Message @{type='approve';operatorId=$script:operatorId};$approveButton.Enabled=$false;$status.Text='אישרת שיתוף ושליטה זמניים.'}})
 $disconnect.Add_Click({Stop-Session 'נותקת. לא מתבצע שיתוף או שליטה.'})
+$form.Add_FormClosing({if($script:ws){Stop-Session 'נותקת.'}})
 [void]$form.ShowDialog()
 

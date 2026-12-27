@@ -79,6 +79,15 @@ $form.Add_Shown({$probe.Show();$drive.Start()})
   Assert ([Math]::Abs($r.x - ($r.w - 100)) -le 2 -and [Math]::Abs($r.y - ($r.h - 90)) -le 2) "the click lands where it was aimed ($($r.x),$($r.y))"
   Assert ($r.text.Length -eq 2 -and $r.text.EndsWith('7')) "two keys arrive within 3 seconds after 200 mouse moves ('$($r.text)')"
 
+  # The operator drops and another one takes over: the customer has to press the button again.
+  $operator.Abort(); $operator.Dispose(); Start-Sleep -Seconds 1
+  $operator = [Net.WebSockets.ClientWebSocket]::new()
+  [void]$operator.ConnectAsync([Uri]"ws://127.0.0.1:$port/ws", $none).GetAwaiter().GetResult()
+  Send @{ type = 'operator'; token = 'windows-test'; code = $code }
+  $m = Read-Message; Assert ($m.state -eq 'waiting_for_consent') 'a second operator has to wait for a new approval'
+  do { $m = Read-Message } until ($m.type -eq 'frame')
+  Assert $true 'the second operator sees the screen after the new approval'
+
   New-Item (Join-Path $work 'disconnect') | Out-Null
   do { $m = Read-Message } until ($m.type -eq 'state' -and $m.state -eq 'ended')
   Assert $true 'the disconnect button ends the session for the operator'
