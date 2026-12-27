@@ -1,0 +1,10 @@
+{
+  "name": "maanah-remote-support-prototype",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Consent-gated remote support relay prototype",
+  "scripts": {
+    "start": "node server.js"
+  }
+}
+
