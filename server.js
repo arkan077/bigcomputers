@@ -15,7 +15,8 @@ const port = Number(process.env.SUPPORT_PORT || process.env.PORT || 8788);
 const operatorToken = process.env.SUPPORT_OPERATOR_TOKEN || crypto.randomBytes(32).toString('base64url');
 const sessions = new Map();
 const clients = new Set();
-const JOIN_TTL = 5 * 60 * 1000;
+const rateLimits = new Map();
+const JOIN_TTL = 10 * 60 * 1000;
 const ACTIVE_TTL = 60 * 60 * 1000;
 
 if (production && (!process.env.SUPPORT_OPERATOR_TOKEN || (!proxyTls && (!process.env.SUPPORT_TLS_KEY || !process.env.SUPPORT_TLS_CERT)))) {
@@ -27,8 +28,18 @@ function sendJson(res, code, body) {
   res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'content-length': data.length, 'cache-control': 'no-store' });
   res.end(data);
 }
-function randomCode() { return crypto.randomBytes(10).toString('base64url').toUpperCase(); }
-function parseAuth(req) { return (req.headers.authorization || '').replace(/^Bearer\s+/i, ''); }
+function randomCode() { return String(crypto.randomInt(0, 10_000_000_000)).padStart(10, '0'); }
+function addressOf(req) {
+  const forwarded = req.headers['x-forwarded-for'];
+  return (typeof forwarded === 'string' ? forwarded.split(',')[0].trim() : req.socket.remoteAddress) || 'unknown';
+}
+function allowRate(key, max, windowMs) {
+  const now = Date.now();
+  let bucket = rateLimits.get(key);
+  if (!bucket || bucket.until <= now) { bucket = { count: 0, until: now + windowMs }; rateLimits.set(key, bucket); }
+  bucket.count++;
+  return bucket.count <= max;
+}
 function cleanup() {
   const now = Date.now();
   for (const [code, s] of sessions) {
@@ -38,6 +49,7 @@ function cleanup() {
       sessions.delete(code);
     }
   }
+  for (const [key, bucket] of rateLimits) if (bucket.until <= now) rateLimits.delete(key);
 }
 
 function httpHandler(req, res) {
@@ -47,8 +59,9 @@ function httpHandler(req, res) {
     return sendJson(res, 200, { token: operatorToken });
   }
   if (req.method === 'POST' && url.pathname === '/api/session') {
-    if (parseAuth(req) !== operatorToken) return sendJson(res, 401, { error: 'unauthorized' });
     cleanup();
+    if (!allowRate(`create:${addressOf(req)}`, 8, 60_000)) return sendJson(res, 429, { error: 'נסה שוב בעוד דקה.' });
+    if (sessions.size >= 1000) return sendJson(res, 503, { error: 'השרת עמוס כרגע. נסה שוב מאוחר יותר.' });
     let code; do { code = randomCode(); } while (sessions.has(code));
     sessions.set(code, { code, created: Date.now(), expires: Date.now() + JOIN_TTL, operator: null, client: null, approved: false, ended: false });
     return sendJson(res, 201, { code, expiresInSeconds: JOIN_TTL / 1000 });
@@ -60,7 +73,7 @@ function httpHandler(req, res) {
   if (req.method === 'GET' && url.pathname === '/client-agent.ps1') {
     const code = url.searchParams.get('code') || '';
     const requestHost = req.headers.host || '';
-    if (!/^[A-Za-z0-9.-]+(?::\d{1,5})?$/.test(requestHost) || (code && !/^[A-Z0-9_-]{10,20}$/.test(code))) {
+    if (!/^[A-Za-z0-9.-]+(?::\d{1,5})?$/.test(requestHost) || (code && !/^\d{10}$/.test(code))) {
       return sendJson(res, 400, { error: 'invalid download parameters' });
     }
     const agentPath = path.join(root, 'client-agent.ps1');
@@ -121,7 +134,9 @@ function onUpgrade(req, socket, head) {
   function handleMessage(raw) {
     let msg; try { msg = JSON.parse(raw.toString('utf8')); } catch { return fail(1007, 'invalid json'); }
     if (!peer.role) {
-      if (msg.type === 'operator' && msg.token === operatorToken && typeof msg.code === 'string') {
+      if (msg.type === 'operator' && msg.token === operatorToken) {
+        if (!allowRate(`operator:${addressOf(req)}`, 20, 60_000)) return fail(1008, 'too many attempts');
+        if (typeof msg.code !== 'string' || !/^\d{10}$/.test(msg.code)) return fail(1008, 'invalid code');
         const s = sessions.get(msg.code); if (!s || s.expires < Date.now() || s.operator) return fail(1008, 'session unavailable');
         peer.role = 'operator'; peer.session = s; s.operator = socket;
         safeSend(socket, { type: 'state', state: s.approved ? 'approved' : s.client ? 'waiting_for_consent' : 'waiting_for_client', expiresAt: s.expires });
