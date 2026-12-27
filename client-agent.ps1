@@ -1,4 +1,4 @@
-param(
+﻿param(
   [string]$DefaultServerUrl = 'ws://127.0.0.1:8788/ws',
   [string]$DefaultCode = ''
 )
@@ -23,18 +23,18 @@ public static class RemoteSupportInput {
   [DllImport("user32.dll")] static extern int GetSystemMetrics(int n);
   static void Mouse(uint flags, int x, int y) {
     int w=Math.Max(1,GetSystemMetrics(0)-1), h=Math.Max(1,GetSystemMetrics(1)-1);
-    INPUT i=new INPUT(); i.type=0; i.U.mi=new MOUSEINPUT{dx=(int)(Math.Max(0,Math.Min(1,x/(double)w))*65535),dy=(int)(Math.Max(0,Math.Min(1,y/(double)h))*65535),dwFlags=flags|0x8000|0x0001};
+    INPUT i=new INPUT(); i.type=0; i.u.mi=new MOUSEINPUT{dx=(int)(Math.Max(0,Math.Min(1,x/(double)w))*65535),dy=(int)(Math.Max(0,Math.Min(1,y/(double)h))*65535),dwFlags=flags|0x8000|0x0001};
     SendInput(1,new INPUT[]{i},Marshal.SizeOf(typeof(INPUT)));
   }
   public static void Move(double x,double y) { Mouse(0,(int)(x*Math.Max(1,GetSystemMetrics(0)-1)),(int)(y*Math.Max(1,GetSystemMetrics(1)-1))); }
-  public static void Click(double x,double y,int button) { Move(x,y); uint down=button==2?0x0020:button==1?0x0008:0x0002; uint up=button==2?0x0040:button==1?0x0010:0x0004; Mouse(down,(int)(x*Math.Max(1,GetSystemMetrics(0)-1)),(int)(y*Math.Max(1,GetSystemMetrics(1)-1))); Mouse(up,(int)(x*Math.Max(1,GetSystemMetrics(0)-1)),(int)(y*Math.Max(1,GetSystemMetrics(1)-1))); }
+  public static void Click(double x,double y,int button) { Move(x,y); uint down=button==2?0x0020u:button==1?0x0008u:0x0002u; uint up=button==2?0x0040u:button==1?0x0010u:0x0004u; Mouse(down,(int)(x*Math.Max(1,GetSystemMetrics(0)-1)),(int)(y*Math.Max(1,GetSystemMetrics(1)-1))); Mouse(up,(int)(x*Math.Max(1,GetSystemMetrics(0)-1)),(int)(y*Math.Max(1,GetSystemMetrics(1)-1))); }
   static ushort Vk(string c) {
     if(c==null)return 0;
     if(c.Length==4 && c.StartsWith("Key")) return (ushort)c[3];
     if(c.Length==6 && c.StartsWith("Digit")) return (ushort)c[5];
     switch(c){case "Enter":return 0x0D;case "NumpadEnter":return 0x0D;case "Tab":return 0x09;case "Space":return 0x20;case "Backspace":return 0x08;case "Delete":return 0x2E;case "Escape":return 0x1B;case "ArrowUp":return 0x26;case "ArrowDown":return 0x28;case "ArrowLeft":return 0x25;case "ArrowRight":return 0x27;case "Home":return 0x24;case "End":return 0x23;case "PageUp":return 0x21;case "PageDown":return 0x22;case "Insert":return 0x2D;case "ShiftLeft":case "ShiftRight":return 0x10;case "ControlLeft":case "ControlRight":return 0x11;case "AltLeft":case "AltRight":return 0x12;case "MetaLeft":case "MetaRight":return 0x5B;case "CapsLock":return 0x14;case "F1":return 0x70;case "F2":return 0x71;case "F3":return 0x72;case "F4":return 0x73;case "F5":return 0x74;case "F6":return 0x75;case "F7":return 0x76;case "F8":return 0x77;case "F9":return 0x78;case "F10":return 0x79;case "F11":return 0x7A;case "F12":return 0x7B;default:return 0;}
   }
-  static void Key(ushort vk,bool up){ if(vk==0)return; INPUT i=new INPUT();i.type=1;i.U.ki=new KEYBDINPUT{vk=vk,flags=up?0x0002u:0u};SendInput(1,new INPUT[]{i},Marshal.SizeOf(typeof(INPUT))); }
+  static void Key(ushort vk,bool up){ if(vk==0)return; INPUT i=new INPUT();i.type=1;i.u.ki=new KEYBDINPUT{vk=vk,flags=up?0x0002u:0u};SendInput(1,new INPUT[]{i},Marshal.SizeOf(typeof(INPUT))); }
   public static void KeyDown(string code) { ushort vk=Vk(code);if(vk!=0 && down.Add(vk))Key(vk,false); }
   public static void KeyUp(string code) { ushort vk=Vk(code);if(vk!=0){Key(vk,true);down.Remove(vk);} }
   public static void ReleaseAllKeys() { foreach(ushort vk in down)Key(vk,true);down.Clear();Key(0x10,true);Key(0x11,true);Key(0x12,true);Key(0x5B,true);Key(0x5C,true); }
@@ -58,24 +58,81 @@ $connect=[System.Windows.Forms.Button]::new();$connect.Text='בקשת הרשאת
 $disconnect=[System.Windows.Forms.Button]::new();$disconnect.Text='ניתוק מיידי';$disconnect.Location=[Drawing.Point]::new(310,320);$disconnect.Size=[Drawing.Size]::new(150,42);$disconnect.BackColor=[Drawing.Color]::FromArgb(163,58,57);$disconnect.ForeColor=[Drawing.Color]::White;$disconnect.FlatStyle='Flat';$disconnect.Enabled=$false;$form.Controls.Add($disconnect)
 $approveButton=[System.Windows.Forms.Button]::new();$approveButton.Text='אישור שיתוף ושליטה';$approveButton.Location=[Drawing.Point]::new(30,365);$approveButton.Size=[Drawing.Size]::new(260,38);$approveButton.BackColor=[Drawing.Color]::FromArgb(28,129,83);$approveButton.ForeColor=[Drawing.Color]::White;$approveButton.FlatStyle='Flat';$approveButton.Enabled=$false;$form.Controls.Add($approveButton)
 $timer=[System.Windows.Forms.Timer]::new();$timer.Interval=350
-$script:ws=$null;$script:recvTask=$null;$script:recvBuf=$null;$script:approved=$false;$script:operatorPresent=$false;$script:frameCounter=0
+$inputTimer=[System.Windows.Forms.Timer]::new();$inputTimer.Interval=30
+$script:ws=$null;$script:recvTask=$null;$script:recvBuf=$null;$script:approved=$false;$script:operatorPresent=$false;$script:frameCounter=0;$script:pendingMove=$null
 
 function Start-Receive {
   if($script:ws -and $script:ws.State -eq [Net.WebSockets.WebSocketState]::Open){$script:recvBuf=[byte[]]::new(65536);$script:recvTask=$script:ws.ReceiveAsync([ArraySegment[byte]]::new($script:recvBuf),[Threading.CancellationToken]::None)}
 }
 function Send-Message($obj){if($script:ws -and $script:ws.State -eq [Net.WebSockets.WebSocketState]::Open){$bytes=[Text.Encoding]::UTF8.GetBytes(($obj|ConvertTo-Json -Compress -Depth 5));$script:ws.SendAsync([ArraySegment[byte]]::new($bytes),[Net.WebSockets.WebSocketMessageType]::Text,$true,[Threading.CancellationToken]::None).GetAwaiter().GetResult()}}
-function Stop-Session($message){$timer.Stop();$script:approved=$false;[RemoteSupportInput]::ReleaseAllKeys();if($script:ws){try{Send-Message @{type='end'};$script:ws.CloseAsync([Net.WebSockets.WebSocketCloseStatus]::NormalClosure,'ended',[Threading.CancellationToken]::None).GetAwaiter().GetResult()}catch{};$script:ws.Dispose();$script:ws=$null};$connect.Enabled=$true;$disconnect.Enabled=$false;$consent.Enabled=$true;$approveButton.Enabled=$false;$status.Text=$message}
+function Stop-Session($message){$timer.Stop();$inputTimer.Stop();$script:approved=$false;[RemoteSupportInput]::ReleaseAllKeys();if($script:ws){try{Send-Message @{type='end'};$script:ws.CloseAsync([Net.WebSockets.WebSocketCloseStatus]::NormalClosure,'ended',[Threading.CancellationToken]::None).GetAwaiter().GetResult()}catch{};$script:ws.Dispose();$script:ws=$null};$connect.Enabled=$true;$disconnect.Enabled=$false;$consent.Enabled=$true;$approveButton.Enabled=$false;$status.Text=$message}
 
+function Invoke-ServerMessage($msg){
+  if($msg.type -eq 'error'){Stop-Session ('השרת דחה את החיבור: '+$msg.message);return}
+  if($msg.type -eq 'operator_present'){$script:operatorPresent=$true;$approveButton.Enabled=$true;$status.Text='נציג התמיכה מחובר. לחץ/י על אישור שיתוף ושליטה כדי להתחיל.';return}
+  if($msg.type -eq 'state'){
+    if($msg.state -eq 'approved'){$script:approved=$true;$approveButton.Enabled=$false;$status.Text='החיבור פעיל באישור שלך. אפשר לנתק בכל רגע.'}
+    elseif($msg.state -eq 'ended'){Stop-Session 'נציג התמיכה סיים את המפגש.'}
+    return
+  }
+  if($msg.type -ne 'input' -or -not $script:approved){return}
+  # Only the newest mouse position matters, so a move is held until the queue is empty.
+  if($msg.action -eq 'move'){$script:pendingMove=$msg;return}
+  Invoke-PendingMove
+  if($msg.action -eq 'click'){[RemoteSupportInput]::Click([double]$msg.x,[double]$msg.y,[int]$msg.button)}
+  elseif($msg.action -eq 'keyDown'){[RemoteSupportInput]::KeyDown([string]$msg.code)}
+  elseif($msg.action -eq 'keyUp'){[RemoteSupportInput]::KeyUp([string]$msg.code)}
+}
+function Invoke-PendingMove {
+  $move=$script:pendingMove;$script:pendingMove=$null
+  if($move -and $script:approved){[RemoteSupportInput]::Move([double]$move.x,[double]$move.y)}
+}
+# Handles everything that is waiting, for at most 100 ms so the disconnect button stays responsive.
+function Receive-Pending {
+  $clock=[Diagnostics.Stopwatch]::StartNew()
+  while($script:ws -and $script:recvTask -and $clock.ElapsedMilliseconds -lt 100){
+    if(-not $script:recvTask.IsCompleted -and -not $script:recvTask.Wait(2)){break}
+    $result=$script:recvTask.GetAwaiter().GetResult()
+    if($result.MessageType -eq [Net.WebSockets.WebSocketMessageType]::Close){Stop-Session 'החיבור נסגר.';return}
+    $text=[Text.Encoding]::UTF8.GetString($script:recvBuf,0,$result.Count)
+    Invoke-ServerMessage ($text|ConvertFrom-Json)
+    if(-not $script:ws){return}
+    Start-Receive
+  }
+  Invoke-PendingMove
+}
+# Captures the whole primary screen first and only then scales it down.
+function Get-ScreenJpeg([int]$maxWidth=1280){
+  $bounds=[Windows.Forms.Screen]::PrimaryScreen.Bounds
+  $full=[Drawing.Bitmap]::new($bounds.Width,$bounds.Height);$image=$full;$g=$null;$ms=[IO.MemoryStream]::new()
+  try{
+    $g=[Drawing.Graphics]::FromImage($full)
+    $g.CopyFromScreen($bounds.Location,[Drawing.Point]::Empty,$bounds.Size,[Drawing.CopyPixelOperation]::SourceCopy)
+    if($bounds.Width -gt $maxWidth){
+      $height=[Math]::Max(1,[int]($bounds.Height*$maxWidth/$bounds.Width))
+      $image=[Drawing.Bitmap]::new($full,$maxWidth,$height)
+    }
+    $image.Save($ms,[Drawing.Imaging.ImageFormat]::Jpeg)
+    return @{data=[Convert]::ToBase64String($ms.ToArray());width=$image.Width;height=$image.Height}
+  }finally{
+    if($g){$g.Dispose()};if(-not [object]::ReferenceEquals($image,$full)){$image.Dispose()};$full.Dispose();$ms.Dispose()
+  }
+}
+
+$inputTimer.Add_Tick({
+  if(-not $script:ws){return}
+  try{Receive-Pending}catch{Stop-Session 'החיבור נותק.'}
+})
 $timer.Add_Tick({
   if(-not $script:ws -or $script:ws.State -ne [Net.WebSockets.WebSocketState]::Open){Stop-Session 'החיבור נסגר.';return}
-  if($script:recvTask -and $script:recvTask.IsCompleted){try{$result=$script:recvTask.GetAwaiter().GetResult();if($result.MessageType -eq [Net.WebSockets.WebSocketMessageType]::Text){$text=[Text.Encoding]::UTF8.GetString($script:recvBuf,0,$result.Count);$msg=$text|ConvertFrom-Json;if($msg.type -eq 'error'){Stop-Session ('השרת דחה את החיבור: '+$msg.message);return}elseif($msg.type -eq 'state') {if($msg.state -eq 'approved'){$script:approved=$true;$approveButton.Enabled=$false;$status.Text='החיבור פעיל באישור שלך. אפשר לנתק בכל רגע.'}elseif($msg.state -eq 'ended'){Stop-Session 'נציג התמיכה סיים את המפגש.'}}elseif($msg.type -eq 'operator_present'){$script:operatorPresent=$true;$approveButton.Enabled=$true;$status.Text='נציג התמיכה מחובר. לחץ/י על אישור שיתוף ושליטה כדי להתחיל.'}elseif($msg.type -eq 'input' -and $script:approved){if($msg.action -eq 'move'){[RemoteSupportInput]::Move([double]$msg.x,[double]$msg.y)}elseif($msg.action -eq 'click'){[RemoteSupportInput]::Click([double]$msg.x,[double]$msg.y,[int]$msg.button)}elseif($msg.action -eq 'keyDown'){[RemoteSupportInput]::KeyDown([string]$msg.code)}elseif($msg.action -eq 'keyUp'){[RemoteSupportInput]::KeyUp([string]$msg.code)}}};Start-Receive}catch{Stop-Session 'החיבור נותק.';return}}
-  if($script:approved){try{$bounds=[Windows.Forms.Screen]::PrimaryScreen.Bounds;$scale=[Math]::Min(1.0,1280.0/$bounds.Width);$w=[Math]::Max(1,[int]($bounds.Width*$scale));$h=[Math]::Max(1,[int]($bounds.Height*$scale));$bmp=[Drawing.Bitmap]::new($w,$h);$g=[Drawing.Graphics]::FromImage($bmp);$g.CopyFromScreen($bounds.Location,[Drawing.Point]::Empty,$bounds.Size,[Drawing.CopyPixelOperation]::SourceCopy);if($w -ne $bounds.Width -or $h -ne $bounds.Height){$small=[Drawing.Bitmap]::new($bmp,$w,$h);$g.Dispose();$bmp.Dispose();$bmp=$small};$ms=[IO.MemoryStream]::new();$bmp.Save($ms,[Drawing.Imaging.ImageFormat]::Jpeg);$data=[Convert]::ToBase64String($ms.ToArray());$script:frameCounter++;Send-Message @{type='frame';data=$data;width=$w;height=$h};$ms.Dispose();$bmp.Dispose()}catch{Stop-Session 'לא ניתן לשדר את המסך.'}}
+  if(-not $script:approved){return}
+  try{$frame=Get-ScreenJpeg;$script:frameCounter++;Send-Message @{type='frame';data=$frame.data;width=$frame.width;height=$frame.height}}catch{Stop-Session 'לא ניתן לשדר את המסך.'}
 })
 
 $connect.Add_Click({
   if(-not $isAdmin){try{$hostExe=(Get-Process -Id $PID).Path;$elevatedArgs='-NoProfile -ExecutionPolicy Bypass -File "'+$script+'" -DefaultServerUrl "'+$DefaultServerUrl+'" -DefaultCode "'+$DefaultCode+'"';Start-Process -FilePath $hostExe -Verb RunAs -ArgumentList $elevatedArgs;$form.Close()}catch{[Windows.Forms.MessageBox]::Show('בקשת UAC בוטלה. לא התחיל חיבור.','לא ניתנה הרשאה')|Out-Null};return}
   if(-not $consent.Checked){$status.Text='צריך לסמן אישור לפני החיבור.';return};if($codeBox.Text.Trim() -notmatch '^\d{10}$'){$status.Text='קוד המפגש צריך להיות בן 10 ספרות. פתח/י קישור תמיכה חדש וקבל/י קוד חדש.';return}
-  try{$uri=[Uri]$serverBox.Text;if($uri.Scheme -notin @('ws','wss')){throw 'כתובת השרת חייבת להתחיל ב־ws:// או wss://'};$script:ws=[Net.WebSockets.ClientWebSocket]::new();$script:ws.ConnectAsync($uri,[Threading.CancellationToken]::None).GetAwaiter().GetResult();Send-Message @{type='client';code=$codeBox.Text.Trim()};Start-Receive;$status.Text='מחובר לשרת. שיתוף המסך יתחיל רק אחרי אישור מפורש של המפעיל/ה.';$connect.Enabled=$false;$disconnect.Enabled=$true;$consent.Enabled=$false;$timer.Start()}catch{$status.Text='החיבור נכשל: '+$_.Exception.Message;if($script:ws){$script:ws.Dispose();$script:ws=$null}}
+  try{$uri=[Uri]$serverBox.Text;if($uri.Scheme -notin @('ws','wss')){throw 'כתובת השרת חייבת להתחיל ב־ws:// או wss://'};$script:ws=[Net.WebSockets.ClientWebSocket]::new();$script:ws.ConnectAsync($uri,[Threading.CancellationToken]::None).GetAwaiter().GetResult();Send-Message @{type='client';code=$codeBox.Text.Trim()};Start-Receive;$status.Text='מחובר לשרת וממתין לנציג. שיתוף המסך יתחיל רק אחרי לחיצה שלך על "אישור שיתוף ושליטה".';$connect.Enabled=$false;$disconnect.Enabled=$true;$consent.Enabled=$false;$timer.Start();$inputTimer.Start()}catch{$status.Text='החיבור נכשל: '+$_.Exception.Message;if($script:ws){$script:ws.Dispose();$script:ws=$null}}
 })
 $approveButton.Add_Click({if($script:operatorPresent){Send-Message @{type='approve'};$approveButton.Enabled=$false;$status.Text='אישרת שיתוף ושליטה זמניים.'}})
 $disconnect.Add_Click({Stop-Session 'נותקת. לא מתבצע שיתוף או שליטה.'})

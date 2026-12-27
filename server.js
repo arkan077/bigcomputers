@@ -44,16 +44,21 @@ function cleanup() {
   const now = Date.now();
   for (const [code, s] of sessions) {
     if (s.expires < now || s.ended) {
-      if (s.operator) s.operator.close(1000, 'expired');
-      if (s.client) s.client.close(1000, 'expired');
+      closePeer(s.operator, 1000, 'expired');
+      closePeer(s.client, 1000, 'expired');
       sessions.delete(code);
     }
   }
   for (const [key, bucket] of rateLimits) if (bucket.until <= now) rateLimits.delete(key);
 }
 
+function parseUrl(req) {
+  try { return new URL(req.url, `http://${req.headers.host || 'localhost'}`); } catch { return null; }
+}
+
 function httpHandler(req, res) {
-  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  const url = parseUrl(req);
+  if (!url) return sendJson(res, 400, { error: 'bad request' });
   const loopback = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress);
   if (req.method === 'GET' && url.pathname === '/api/dev-token' && !production && loopback) {
     return sendJson(res, 200, { token: operatorToken });
@@ -78,7 +83,10 @@ function httpHandler(req, res) {
     }
     const agentPath = path.join(root, 'client-agent.ps1');
     let agent = fs.readFileSync(agentPath, 'utf8');
-    agent = agent.replace("[string]$DefaultServerUrl = 'ws://127.0.0.1:8788/ws'", `[string]$DefaultServerUrl = 'wss://${requestHost}/ws'`);
+    // Windows PowerShell 5.1 reads a file without a BOM as ANSI, which breaks the Hebrew strings.
+    if (!agent.startsWith('\uFEFF')) agent = '\uFEFF' + agent;
+    const scheme = production ? 'wss' : 'ws';
+    agent = agent.replace("[string]$DefaultServerUrl = 'ws://127.0.0.1:8788/ws'", `[string]$DefaultServerUrl = '${scheme}://${requestHost}/ws'`);
     agent = agent.replace("[string]$DefaultCode = ''", `[string]$DefaultCode = '${code}'`);
     const data = Buffer.from(agent, 'utf8');
     res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'content-disposition': 'attachment; filename="maanah-client-agent.ps1"', 'content-length': data.length, 'cache-control': 'no-store' });
@@ -101,21 +109,21 @@ function encodeFrame(opcode, payload) {
   return Buffer.concat([header, body]);
 }
 function safeSend(peer, object) {
-  if (!peer || peer.destroyed) return;
+  if (!peer || peer.destroyed || peer.writableEnded) return;
   const text = JSON.stringify(object);
-  if (Buffer.byteLength(text) > 6_000_000) return peer.close(1009, 'message too large');
+  if (Buffer.byteLength(text) > 6_000_000) return closePeer(peer, 1009, 'message too large');
   peer.write(encodeFrame(1, text));
 }
 function closePeer(peer, code = 1000, why = 'closed') {
-  if (!peer || peer.destroyed) return;
+  if (!peer || peer.destroyed || peer.writableEnded) return;
   const reason = Buffer.from(why).subarray(0, 100);
   const body = Buffer.alloc(2 + reason.length); body.writeUInt16BE(code, 0); reason.copy(body, 2);
   peer.write(encodeFrame(8, body)); peer.end();
 }
 
 function onUpgrade(req, socket, head) {
-  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-  if (url.pathname !== '/ws' || !req.headers['sec-websocket-key'] || req.headers['sec-websocket-version'] !== '13') {
+  const url = parseUrl(req);
+  if (!url || url.pathname !== '/ws' || !req.headers['sec-websocket-key'] || req.headers['sec-websocket-version'] !== '13') {
     socket.write('HTTP/1.1 400 Bad Request\r\n\r\n'); return socket.destroy();
   }
   const origin = req.headers.origin;
@@ -127,12 +135,13 @@ function onUpgrade(req, socket, head) {
   const accept = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
   socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
   socket.setNoDelay(true);
-  const peer = { socket, buffer: head || Buffer.alloc(0), role: null, session: null, destroyed: false, close(code, why) { closePeer(socket, code, why); } };
+  const peer = { socket, buffer: head || Buffer.alloc(0), role: null, session: null, closing: false, fragments: null, fragmentBytes: 0 };
   clients.add(peer);
 
-  function fail(code, message) { safeSend(socket, { type: 'error', message }); closePeer(socket, code, message); }
+  function fail(code, message) { if (peer.closing) return; peer.closing = true; safeSend(socket, { type: 'error', message }); closePeer(socket, code, message); }
   function handleMessage(raw) {
     let msg; try { msg = JSON.parse(raw.toString('utf8')); } catch { return fail(1007, 'invalid json'); }
+    if (!msg || typeof msg !== 'object') return fail(1007, 'invalid message');
     if (!peer.role) {
       if (msg.type === 'operator' && msg.token === operatorToken) {
         if (!allowRate(`operator:${addressOf(req)}`, 20, 60_000)) return fail(1008, 'too many attempts');
@@ -151,6 +160,7 @@ function onUpgrade(req, socket, head) {
         if (s.operator) safeSend(socket, { type: 'operator_present' });
         return;
       }
+      if (msg.type === 'operator') return fail(1008, 'invalid operator token');
       return fail(1008, 'authenticate first');
     }
     const s = peer.session;
@@ -160,6 +170,7 @@ function onUpgrade(req, socket, head) {
     }
     if (peer.role === 'client' && msg.type === 'frame' && s.approved) {
       if (typeof msg.data !== 'string' || msg.data.length > 5_500_000) return fail(1009, 'frame too large');
+      if (!Number.isFinite(msg.width) || !Number.isFinite(msg.height)) return fail(1007, 'invalid frame size');
       safeSend(s.operator, { type: 'frame', data: msg.data, width: msg.width, height: msg.height }); return;
     }
     if (peer.role === 'operator' && msg.type === 'input' && s.approved) {
@@ -172,9 +183,9 @@ function onUpgrade(req, socket, head) {
   }
 
   function parseFrames() {
-    while (peer.buffer.length >= 2) {
+    while (!peer.closing && peer.buffer.length >= 2) {
       const b0 = peer.buffer[0], b1 = peer.buffer[1];
-      const opcode = b0 & 0x0f, masked = !!(b1 & 0x80);
+      const fin = !!(b0 & 0x80), opcode = b0 & 0x0f, masked = !!(b1 & 0x80);
       let len = b1 & 0x7f, offset = 2;
       if (len === 126) { if (peer.buffer.length < 4) return; len = peer.buffer.readUInt16BE(2); offset = 4; }
       else if (len === 127) { if (peer.buffer.length < 10) return; const big = peer.buffer.readBigUInt64BE(2); if (big > 6_000_000n) return fail(1009, 'message too large'); len = Number(big); offset = 10; }
@@ -184,14 +195,25 @@ function onUpgrade(req, socket, head) {
       const payload = Buffer.from(peer.buffer.subarray(offset, offset + len));
       for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
       peer.buffer = peer.buffer.subarray(offset + len);
-      if (opcode === 8) { closePeer(socket); return; }
+      if (opcode === 8) { peer.closing = true; closePeer(socket); return; }
       if (opcode === 9) { socket.write(encodeFrame(10, payload)); continue; }
-      if (opcode !== 1) return fail(1003, 'text messages only');
-      handleMessage(payload);
+      if (opcode === 10) continue; // .NET clients send an unsolicited pong every 30 seconds while idle
+      if (opcode === 0 ? !peer.fragments : peer.fragments) return fail(1002, 'unexpected fragment');
+      if (opcode !== 0 && opcode !== 1) return fail(1003, 'text messages only');
+      if (fin && !peer.fragments) { handleMessage(payload); continue; }
+      peer.fragments = peer.fragments || [];
+      peer.fragments.push(payload);
+      peer.fragmentBytes += payload.length;
+      if (peer.fragmentBytes > 6_000_000 || peer.fragments.length > 10_000) return fail(1009, 'message too large');
+      if (fin) { const whole = Buffer.concat(peer.fragments); peer.fragments = null; peer.fragmentBytes = 0; handleMessage(whole); }
     }
   }
-  socket.on('data', chunk => { peer.buffer = Buffer.concat([peer.buffer, chunk]); parseFrames(); });
-  if (peer.buffer.length) parseFrames();
+  // One faulty connection must never take down the other sessions.
+  function receive() {
+    try { parseFrames(); } catch (error) { console.error('connection error:', error.message); fail(1011, 'internal error'); }
+  }
+  socket.on('data', chunk => { if (peer.closing) return; peer.buffer = Buffer.concat([peer.buffer, chunk]); receive(); });
+  if (peer.buffer.length) receive();
   socket.on('close', () => {
     clients.delete(peer);
     const s = peer.session;
