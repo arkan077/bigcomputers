@@ -28,7 +28,7 @@ $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefiniti
 
 function New-Stub { $s = [pscustomobject]@{ Enabled = $false; Text = '' }; $s | Add-Member ScriptMethod Stop {}; $s }
 $timer = New-Stub; $inputTimer = New-Stub; $status = New-Stub; $connect = New-Stub; $disconnect = New-Stub; $consent = New-Stub; $approveButton = New-Stub
-$script:approved = $false; $script:operatorPresent = $false; $script:pendingMove = $null
+$script:approved = $false; $script:operatorPresent = $false; $script:pendingMove = $null; $script:recvText = [IO.MemoryStream]::new()
 $script:ws = [Net.WebSockets.ClientWebSocket]::new(); $script:ws.Options.Proxy = $null
 [void]$script:ws.ConnectAsync([Uri]"ws://127.0.0.1:$Port/ws", [Threading.CancellationToken]::None).GetAwaiter().GetResult()
 Send-Message @{ type = 'client'; code = $Code } | Out-Null

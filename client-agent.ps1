@@ -59,7 +59,7 @@ $disconnect=[System.Windows.Forms.Button]::new();$disconnect.Text='ניתוק מ
 $approveButton=[System.Windows.Forms.Button]::new();$approveButton.Text='אישור שיתוף ושליטה';$approveButton.Location=[Drawing.Point]::new(30,365);$approveButton.Size=[Drawing.Size]::new(260,38);$approveButton.BackColor=[Drawing.Color]::FromArgb(28,129,83);$approveButton.ForeColor=[Drawing.Color]::White;$approveButton.FlatStyle='Flat';$approveButton.Enabled=$false;$form.Controls.Add($approveButton)
 $timer=[System.Windows.Forms.Timer]::new();$timer.Interval=350
 $inputTimer=[System.Windows.Forms.Timer]::new();$inputTimer.Interval=30
-$script:ws=$null;$script:recvTask=$null;$script:recvBuf=$null;$script:approved=$false;$script:operatorPresent=$false;$script:frameCounter=0;$script:pendingMove=$null
+$script:ws=$null;$script:recvTask=$null;$script:recvBuf=$null;$script:approved=$false;$script:operatorPresent=$false;$script:frameCounter=0;$script:pendingMove=$null;$script:recvText=[IO.MemoryStream]::new()
 
 function Start-Receive {
   if($script:ws -and $script:ws.State -eq [Net.WebSockets.WebSocketState]::Open){$script:recvBuf=[byte[]]::new(65536);$script:recvTask=$script:ws.ReceiveAsync([ArraySegment[byte]]::new($script:recvBuf),[Threading.CancellationToken]::None)}
@@ -94,9 +94,13 @@ function Receive-Pending {
     if(-not $script:recvTask.IsCompleted -and -not $script:recvTask.Wait(2)){break}
     $result=$script:recvTask.GetAwaiter().GetResult()
     if($result.MessageType -eq [Net.WebSockets.WebSocketMessageType]::Close){Stop-Session 'החיבור נסגר.';return}
-    $text=[Text.Encoding]::UTF8.GetString($script:recvBuf,0,$result.Count)
-    Invoke-ServerMessage ($text|ConvertFrom-Json)
-    if(-not $script:ws){return}
+    # Windows PowerShell 5.1 can deliver one message in several parts.
+    $script:recvText.Write($script:recvBuf,0,$result.Count)
+    if($result.EndOfMessage){
+      $text=[Text.Encoding]::UTF8.GetString($script:recvText.ToArray());$script:recvText.SetLength(0)
+      Invoke-ServerMessage ($text|ConvertFrom-Json)
+      if(-not $script:ws){return}
+    }
     Start-Receive
   }
   Invoke-PendingMove
@@ -132,7 +136,7 @@ $timer.Add_Tick({
 $connect.Add_Click({
   if(-not $isAdmin){try{$hostExe=(Get-Process -Id $PID).Path;$elevatedArgs='-NoProfile -ExecutionPolicy Bypass -File "'+$script+'" -DefaultServerUrl "'+$DefaultServerUrl+'" -DefaultCode "'+$DefaultCode+'"';Start-Process -FilePath $hostExe -Verb RunAs -ArgumentList $elevatedArgs;$form.Close()}catch{[Windows.Forms.MessageBox]::Show('בקשת UAC בוטלה. לא התחיל חיבור.','לא ניתנה הרשאה')|Out-Null};return}
   if(-not $consent.Checked){$status.Text='צריך לסמן אישור לפני החיבור.';return};if($codeBox.Text.Trim() -notmatch '^\d{10}$'){$status.Text='קוד המפגש צריך להיות בן 10 ספרות. פתח/י קישור תמיכה חדש וקבל/י קוד חדש.';return}
-  try{$uri=[Uri]$serverBox.Text;if($uri.Scheme -notin @('ws','wss')){throw 'כתובת השרת חייבת להתחיל ב־ws:// או wss://'};$script:ws=[Net.WebSockets.ClientWebSocket]::new();$script:ws.ConnectAsync($uri,[Threading.CancellationToken]::None).GetAwaiter().GetResult();Send-Message @{type='client';code=$codeBox.Text.Trim()};Start-Receive;$status.Text='מחובר לשרת וממתין לנציג. שיתוף המסך יתחיל רק אחרי לחיצה שלך על "אישור שיתוף ושליטה".';$connect.Enabled=$false;$disconnect.Enabled=$true;$consent.Enabled=$false;$timer.Start();$inputTimer.Start()}catch{$status.Text='החיבור נכשל: '+$_.Exception.Message;if($script:ws){$script:ws.Dispose();$script:ws=$null}}
+  try{$uri=[Uri]$serverBox.Text;if($uri.Scheme -notin @('ws','wss')){throw 'כתובת השרת חייבת להתחיל ב־ws:// או wss://'};$script:recvText.SetLength(0);$script:pendingMove=$null;$script:ws=[Net.WebSockets.ClientWebSocket]::new();$script:ws.ConnectAsync($uri,[Threading.CancellationToken]::None).GetAwaiter().GetResult();Send-Message @{type='client';code=$codeBox.Text.Trim()};Start-Receive;$status.Text='מחובר לשרת וממתין לנציג. שיתוף המסך יתחיל רק אחרי לחיצה שלך על "אישור שיתוף ושליטה".';$connect.Enabled=$false;$disconnect.Enabled=$true;$consent.Enabled=$false;$timer.Start();$inputTimer.Start()}catch{$status.Text='החיבור נכשל: '+$_.Exception.Message;if($script:ws){$script:ws.Dispose();$script:ws=$null}}
 })
 $approveButton.Add_Click({if($script:operatorPresent){Send-Message @{type='approve'};$approveButton.Enabled=$false;$status.Text='אישרת שיתוף ושליטה זמניים.'}})
 $disconnect.Add_Click({Stop-Session 'נותקת. לא מתבצע שיתוף או שליטה.'})
